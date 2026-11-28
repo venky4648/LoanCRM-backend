@@ -358,6 +358,12 @@ const leadSchema = new mongoose.Schema(
       handoverRemarks: { type: String },
       processingOwner: { type: String },
     },
+    returnToSales: {
+      isReturned: { type: Boolean, default: false },
+      returnedAt: { type: String },
+      returnedBy: { type: String },
+      returnReason: { type: String },
+    },
   },
   {
     timestamps: true,
@@ -365,3 +371,4 @@ const leadSchema = new mongoose.Schema(
 );
 
 export const Lead = mongoose.model("Lead", leadSchema);
+export default Lead;

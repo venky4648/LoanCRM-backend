@@ -4,6 +4,8 @@ import { env } from "./config/env.js";
 import { connectDB } from "./config/db.js";
 import authRoutes from "./routes/authRoutes.js";
 import leadRoutes from "./routes/leadRoutes.js";
+import loanApplicationRoutes from "./routes/loanApplicationRoutes.js";
+import disbursementRoutes from "./routes/disbursementRoutes.js";
 
 const app = express();
 
@@ -29,6 +31,8 @@ app.get("/api/v1/health", (_req, res) => {
 // API Routes
 app.use("/api/v1/auth", authRoutes);
 app.use("/api/v1/leads", leadRoutes);
+app.use("/api/v1/loan-applications", loanApplicationRoutes);
+app.use("/api/v1/disbursements", disbursementRoutes);
 
 // 404 Handler
 app.use((_req, res) => {

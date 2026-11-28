@@ -14,6 +14,145 @@ async function generateUniqueLeadId() {
   return `NL-${Date.now().toString().slice(-4)}`;
 }
 
+// Public Student Registration (no staff authentication required)
+export async function publicRegisterLead(req, res) {
+  try {
+    const data = req.body || {};
+
+    if (!data.student || !data.student.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: "Student name is required for registration.",
+      });
+    }
+
+    if (!data.phone && !data.email) {
+      return res.status(400).json({
+        success: false,
+        error: "At least one contact method (phone or email) is required.",
+      });
+    }
+
+    const leadId = await generateUniqueLeadId();
+
+    const defaultDocs = [
+      { id: "doc_1", name: "Aadhaar & PAN", required: true, collectionStatus: "Not Received", verificationStatus: "Pending" },
+      { id: "doc_2", name: "Admission letter", required: true, collectionStatus: "Not Received", verificationStatus: "Pending" },
+      { id: "doc_3", name: "Academic marksheets", required: true, collectionStatus: "Not Received", verificationStatus: "Pending" },
+      { id: "doc_4", name: "Co-applicant salary slips / ITR", required: true, collectionStatus: "Not Received", verificationStatus: "Pending" },
+      { id: "doc_5", name: "Bank statement (6 months)", required: true, collectionStatus: "Not Received", verificationStatus: "Pending" },
+    ];
+
+    const initialActivity = {
+      id: `act_${Date.now()}`,
+      type: "first_contact",
+      description: `Public registration submitted by student via Student Portal.`,
+      updatedBy: "Student Portal",
+      timestamp: new Date().toISOString(),
+    };
+
+    const newLead = new Lead({
+      leadId,
+      student: data.student.trim(),
+      phone: data.phone || "",
+      alternativePhone: data.alternativePhone || "",
+      email: data.email || "",
+      source: "Student Portal",
+      sourceName: data.sourceName || "Direct Online Application",
+      country: data.country || data.studyCountry || "",
+      planningCountry: data.planningCountry || "",
+      studyCountry: data.studyCountry || data.country || "",
+      university: data.university || "University Partner",
+      course: data.course || "",
+      intake: data.intake || "Fall 2026",
+      loanType: data.loanType === "Secured" || data.loanType === "Unsecured" ? data.loanType : "Unsecured",
+      amount: typeof data.amount === "number" ? data.amount : Number(data.amount) || 0,
+      loanRequirement: data.loanRequirement || "",
+      stage: "New Lead",
+      contactStatus: "Not Contacted",
+      interestStatus: "Not Contacted",
+      notInterestedReason: "",
+      lender: "Not assigned",
+      owner: "Sales Team",
+      coApplicant: data.coApplicant || {
+        name: "Co-Applicant",
+        relation: "Parent",
+        employment: "Salaried",
+        organisation: "Private Company",
+        monthlyIncome: 80000,
+        obligations: 10000,
+        city: "Hyderabad",
+        phone: "",
+        alternativePhone: "",
+        email: "",
+        workplace: "",
+        vintage: "",
+        annualIncome: 0,
+        currentAddress: "",
+        permanentAddress: "",
+      },
+      guarantor: data.guarantor || {
+        name: "",
+        phone: "",
+        alternativePhone: "",
+        email: "",
+        relation: "",
+        employment: "",
+        organisation: "",
+        workplace: "",
+        vintage: "",
+        monthlyIncome: 0,
+        annualIncome: 0,
+        obligations: 0,
+        address: "",
+        currentAddress: "",
+        permanentAddress: "",
+      },
+      academics: data.academics || {
+        tenth: "",
+        twelfth: "",
+        graduation: "",
+        tests: "",
+        experience: "",
+      },
+      collateral: data.collateral || {
+        hasCollateral: "No",
+        type: "",
+        location: "",
+        marketValue: 0,
+        owner: "",
+      },
+      studentDocuments: Array.isArray(data.studentDocuments) ? data.studentDocuments : [],
+      parentDocuments: Array.isArray(data.parentDocuments) ? data.parentDocuments : [],
+      propertyDocuments: Array.isArray(data.propertyDocuments) ? data.propertyDocuments : [],
+      studentDocumentsStatus: "Not Received",
+      parentDocumentsStatus: "Not Received",
+      propertyDocumentsStatus: "Not Received",
+      workflowDocuments: defaultDocs,
+      followUps: [],
+      activities: [initialActivity],
+      handover: { isHandedOver: false },
+    });
+
+    const saved = await newLead.save();
+
+    const leadObj = saved.toObject();
+    leadObj.id = leadObj.leadId;
+
+    res.status(201).json({
+      success: true,
+      message: "Student lead registered successfully via portal",
+      lead: leadObj,
+    });
+  } catch (error) {
+    console.error("[publicRegisterLead] Error:", error);
+    res.status(500).json({
+      success: false,
+      error: error.message || "Failed to process student registration",
+    });
+  }
+}
+
 const uploadDirectory = path.resolve(process.cwd(), "uploads");
 fs.mkdirSync(uploadDirectory, { recursive: true });
 
@@ -255,10 +394,27 @@ export async function uploadLeadDocuments(req, res) {
   }
 }
 
-// 2. Get all Leads
+// 2. Get all Leads (with Role-Based scoping)
 export async function getAllLeads(req, res) {
   try {
-    const leads = await Lead.find().sort({ createdAt: -1 }).lean();
+    let filter = {};
+
+    // Telecom (Sales Team) sees their own leads, unassigned leads, or new leads
+    if (req.user && req.user.role === "telecom") {
+      filter = {
+        $or: [
+          { owner: req.user.name },
+          { owner: req.user.email },
+          { owner: "Sales Team" },
+          { owner: "" },
+          { owner: null },
+          { owner: { $exists: false } },
+          { stage: "New Lead" },
+        ],
+      };
+    }
+
+    const leads = await Lead.find(filter).sort({ createdAt: -1 }).lean();
     const formatted = leads.map((l) => ({
       ...l,
       id: l.leadId || String(l._id),
@@ -285,6 +441,23 @@ export async function getLeadById(req, res) {
       return res.status(404).json({ success: false, error: "Lead not found" });
     }
 
+    // Role-based access check for telecom (Sales)
+    if (req.user && req.user.role === "telecom") {
+      const isAssignedToOther =
+        lead.owner &&
+        lead.owner !== "Sales Team" &&
+        lead.owner !== req.user.name &&
+        lead.owner !== req.user.email &&
+        lead.stage !== "New Lead";
+
+      if (isAssignedToOther) {
+        return res.status(403).json({
+          success: false,
+          error: "Access denied. This lead is assigned to another sales executive.",
+        });
+      }
+    }
+
     res.json({
       success: true,
       lead: { ...lead, id: lead.leadId || String(lead._id) },
@@ -299,17 +472,53 @@ export async function getLeadById(req, res) {
 export async function updateLead(req, res) {
   try {
     const { id } = req.params;
-    const updates = req.body;
+    const updates = req.body || {};
+
+    // Managers have strictly read-only access to leads
+    if (req.user && req.user.role === "manager") {
+      return res.status(403).json({
+        success: false,
+        error: "Managers have read-only access to leads.",
+      });
+    }
+
+    const leadToUpdate = await Lead.findOne({
+      $or: [{ leadId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }],
+    });
+
+    if (!leadToUpdate) {
+      return res.status(404).json({ success: false, error: "Lead not found" });
+    }
+
+    // Role-based ownership check for telecom (Sales)
+    if (req.user && req.user.role === "telecom") {
+      const isAssignedToOther =
+        leadToUpdate.owner &&
+        leadToUpdate.owner !== "Sales Team" &&
+        leadToUpdate.owner !== req.user.name &&
+        leadToUpdate.owner !== req.user.email &&
+        leadToUpdate.stage !== "New Lead";
+
+      if (isAssignedToOther) {
+        return res.status(403).json({
+          success: false,
+          error: "Access denied. You can only update leads assigned to you or unassigned new leads.",
+        });
+      }
+
+      // Telecom users cannot alter sensitive lender/sanction fields or re-assign owner arbitrarily
+      delete updates.lenderStatus;
+      delete updates.lenderApplicationNo;
+      delete updates.lenderSanctionAmount;
+      delete updates.lenderRejectionReason;
+      delete updates.lenderSubmissions;
+    }
 
     const lead = await Lead.findOneAndUpdate(
-      { $or: [{ leadId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }] },
+      { _id: leadToUpdate._id },
       { $set: updates },
       { new: true, runValidators: true }
     ).lean();
-
-    if (!lead) {
-      return res.status(404).json({ success: false, error: "Lead not found" });
-    }
 
     res.json({
       success: true,
@@ -322,10 +531,18 @@ export async function updateLead(req, res) {
   }
 }
 
-// 5. Delete Lead
+// 5. Delete Lead (Super Admin only)
 export async function deleteLead(req, res) {
   try {
     const { id } = req.params;
+
+    if (req.user && req.user.role !== "superadmin") {
+      return res.status(403).json({
+        success: false,
+        error: "Only Super Admin users can delete lead records.",
+      });
+    }
+
     const deleted = await Lead.findOneAndDelete({
       $or: [{ leadId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }],
     });
@@ -530,6 +747,16 @@ export async function updateLeadDocument(req, res) {
 
     if (!docName && !docId) {
       return res.status(400).json({ success: false, error: "Document name or ID is required." });
+    }
+
+    // Role check: Only Relationship Manager & Super Admin can set verification status to Verified or Rejected
+    if (verificationStatus && (verificationStatus === "Verified" || verificationStatus === "Rejected")) {
+      if (req.user && req.user.role !== "relationship_manager" && req.user.role !== "superadmin") {
+        return res.status(403).json({
+          success: false,
+          error: "Only Relationship Managers and Super Admins can verify or reject documents.",
+        });
+      }
     }
 
     const lead = await Lead.findOne({
@@ -906,6 +1133,71 @@ export async function handoverLead(req, res) {
   } catch (error) {
     console.error("[handoverLead] Error:", error);
     res.status(500).json({ success: false, error: error.message || "Failed to handover lead" });
+  }
+}
+
+// 14b. Return File to Sales Team for Correction (RM & Super Admin only)
+export async function returnLeadToSales(req, res) {
+  try {
+    const { id } = req.params;
+    const { reason, authorName } = req.body || {};
+
+    if (!reason || !reason.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: "A reason/remark is required when returning a file to Sales for correction.",
+      });
+    }
+
+    const lead = await Lead.findOne({
+      $or: [{ leadId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }],
+    });
+
+    if (!lead) {
+      return res.status(404).json({ success: false, error: "Lead not found." });
+    }
+
+    const nowIso = new Date().toISOString();
+    const returnAuthor = authorName || req.user?.name || "Relationship Manager";
+
+    // Update lead handover state and stage
+    lead.handover = lead.handover || {};
+    lead.handover.isHandedOver = false;
+    lead.stage = "Returned for Corrections";
+
+    // Track return details
+    lead.returnToSales = {
+      isReturned: true,
+      returnedAt: nowIso,
+      returnedBy: returnAuthor,
+      returnReason: reason.trim(),
+    };
+
+    lead.activities.unshift({
+      id: `act_${Date.now()}`,
+      type: "returned_to_sales",
+      description: `Application file returned to Sales Team for corrections by ${returnAuthor}.`,
+      comment: reason.trim(),
+      updatedBy: returnAuthor,
+      timestamp: nowIso,
+    });
+
+    await lead.save();
+
+    const formatted = lead.toObject();
+    formatted.id = formatted.leadId || String(formatted._id);
+
+    res.json({
+      success: true,
+      message: "Lead file successfully returned to Sales Team for correction",
+      lead: formatted,
+    });
+  } catch (error) {
+    console.error("[returnLeadToSales] Error:", error);
+    res.status(500).json({
+      success: false,
+      error: error.message || "Failed to return lead to Sales Team",
+    });
   }
 }
 
