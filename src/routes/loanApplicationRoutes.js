@@ -40,11 +40,10 @@ router.post(
 );
 
 // 4. Update Application Lifecycle Status
-router.put(
-  "/:id/status",
-  authorize("relationship_manager", "superadmin"),
-  updateApplicationStatus
-);
+router
+  .route("/:id/status")
+  .put(authorize("relationship_manager", "superadmin"), updateApplicationStatus)
+  .patch(authorize("relationship_manager", "superadmin"), updateApplicationStatus);
 
 // 5. Bank Query Management
 router.post(
@@ -53,11 +52,10 @@ router.post(
   addBankQuery
 );
 
-router.put(
-  "/:id/queries/:queryId",
-  authorize("relationship_manager", "superadmin"),
-  respondBankQuery
-);
+router
+  .route("/:id/queries/:queryId")
+  .put(authorize("relationship_manager", "superadmin"), respondBankQuery)
+  .patch(authorize("relationship_manager", "superadmin"), respondBankQuery);
 
 // 6. Record Bank Decision & Sanction Details (with revision history)
 router.post(
@@ -65,10 +63,20 @@ router.post(
   authorize("relationship_manager", "superadmin"),
   recordSanctionDecision
 );
+router.post(
+  "/:id/decision",
+  authorize("relationship_manager", "superadmin"),
+  recordSanctionDecision
+);
 
 // 7. Student Sanction Acceptance
 router.post(
   "/:id/acceptance",
+  authorize("relationship_manager", "superadmin"),
+  recordStudentAcceptance
+);
+router.post(
+  "/:id/student-acceptance",
   authorize("relationship_manager", "superadmin"),
   recordStudentAcceptance
 );

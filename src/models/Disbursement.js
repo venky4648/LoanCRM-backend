@@ -34,12 +34,22 @@ const disbursementSchema = new mongoose.Schema(
     beneficiaryType: {
       type: String,
       required: true,
-      enum: ["University Direct", "Student Account", "Forex Card Vendor", "Escrow Account", "Other"],
+      enum: ["University Direct", "Student Account", "Co-borrower Account", "Forex Card Vendor", "Escrow Account", "Other"],
       default: "University Direct",
     },
     beneficiaryName: {
       type: String,
       required: true,
+      trim: true,
+    },
+    beneficiaryAccount: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    beneficiaryBankIfscSwift: {
+      type: String,
+      default: "",
       trim: true,
     },
     requestedAmount: {
@@ -79,6 +89,23 @@ const disbursementSchema = new mongoose.Schema(
     remarks: {
       type: String,
       default: "",
+    },
+    commissionAmount: {
+      type: Number,
+      default: 0,
+    },
+    commissionStatus: {
+      type: String,
+      enum: ["Pending", "Invoiced", "Received"],
+      default: "Pending",
+    },
+    commissionReceivedDate: {
+      type: String,
+    },
+    commissionInvoiceRef: {
+      type: String,
+      default: "",
+      trim: true,
     },
     createdBy: {
       type: String,

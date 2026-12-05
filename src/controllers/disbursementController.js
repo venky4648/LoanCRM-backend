@@ -1,6 +1,10 @@
 import Disbursement from "../models/Disbursement.js";
 import LoanApplication from "../models/LoanApplication.js";
 import Lead from "../models/Lead.js";
+import {
+  sendDisbursementNotificationEmail,
+  notifyStaffOnCaseEvent,
+} from "../services/emailServiceClient.js";
 
 // Helper to keep parent Lead synced with total disbursed
 async function syncParentLeadDisbursement(leadId) {
@@ -53,6 +57,17 @@ export async function listDisbursements(req, res) {
       .filter((d) => d.status === "Request Submitted" || d.status === "Bank Processing")
       .reduce((sum, d) => sum + (Number(d.requestedAmount) || 0), 0);
 
+    const totalCommissionBooked = allDisbursements.reduce(
+      (sum, d) => sum + (Number(d.commissionAmount) || 0),
+      0
+    );
+    const totalCommissionReceived = allDisbursements
+      .filter((d) => d.commissionStatus === "Received")
+      .reduce((sum, d) => sum + (Number(d.commissionAmount) || 0), 0);
+    const totalCommissionPending = allDisbursements
+      .filter((d) => d.commissionStatus !== "Received")
+      .reduce((sum, d) => sum + (Number(d.commissionAmount) || 0), 0);
+
     res.json({
       success: true,
       disbursements,
@@ -63,6 +78,9 @@ export async function listDisbursements(req, res) {
         totalTransactions: allDisbursements.length,
         disbursedCount: allDisbursements.filter((d) => d.status === "Disbursed").length,
         pendingCount: allDisbursements.filter((d) => d.status === "Request Submitted" || d.status === "Bank Processing").length,
+        totalCommissionBooked,
+        totalCommissionReceived,
+        totalCommissionPending,
       },
     });
   } catch (error) {
@@ -80,6 +98,8 @@ export async function createDisbursement(req, res) {
       purpose,
       beneficiaryType,
       beneficiaryName,
+      beneficiaryAccount,
+      beneficiaryBankIfscSwift,
       requestedAmount,
       approvedAmount,
       actualDisbursedAmount,
@@ -87,6 +107,10 @@ export async function createDisbursement(req, res) {
       paymentDate,
       transactionReference,
       remarks,
+      commissionAmount,
+      commissionStatus,
+      commissionReceivedDate,
+      commissionInvoiceRef,
     } = req.body;
 
     if (!loanApplicationId || !requestedAmount) {
@@ -116,6 +140,8 @@ export async function createDisbursement(req, res) {
       purpose: purpose || "Tuition Fees",
       beneficiaryType: beneficiaryType || "University Direct",
       beneficiaryName: beneficiaryName || application.university || "University Partner",
+      beneficiaryAccount: beneficiaryAccount || "",
+      beneficiaryBankIfscSwift: beneficiaryBankIfscSwift || "",
       requestedAmount: Number(requestedAmount),
       approvedAmount: Number(approvedAmount) || Number(requestedAmount),
       actualDisbursedAmount: Number(actualDisbursedAmount) || 0,
@@ -123,6 +149,10 @@ export async function createDisbursement(req, res) {
       paymentDate: paymentDate || (status === "Disbursed" ? new Date().toISOString() : undefined),
       transactionReference: transactionReference || "",
       remarks: remarks || "",
+      commissionAmount: Number(commissionAmount) || 0,
+      commissionStatus: commissionStatus || "Pending",
+      commissionReceivedDate: commissionReceivedDate || undefined,
+      commissionInvoiceRef: commissionInvoiceRef || "",
       createdBy: req.user?.name || "Relationship Manager",
       updatedBy: req.user?.name || "Relationship Manager",
     });
@@ -131,6 +161,35 @@ export async function createDisbursement(req, res) {
 
     if (saved.status === "Disbursed") {
       await syncParentLeadDisbursement(application.leadId);
+      const disbursedAmt = saved.actualDisbursedAmount || saved.approvedAmount || saved.requestedAmount;
+      Lead.findOne({ leadId: application.leadId })
+        .select("email student owner")
+        .lean()
+        .then(async (lead) => {
+          if (lead?.email) {
+            await sendDisbursementNotificationEmail({
+              email: lead.email,
+              studentName: lead.student || saved.studentName,
+              leadId: application.leadId,
+              lender: saved.lender,
+              trancheNumber: saved.trancheNumber,
+              amount: disbursedAmt,
+              purpose: saved.purpose,
+              transactionReference: saved.transactionReference,
+            });
+          }
+          await notifyStaffOnCaseEvent({
+            leadOwnerName: lead?.owner,
+            eventTitle: `Disbursement Released (Tranche #${saved.trancheNumber})`,
+            leadId: application.leadId,
+            studentName: lead?.student || saved.studentName,
+            lender: saved.lender,
+            amountLabel: "Disbursed Amount",
+            amount: disbursedAmt,
+            details: `Purpose: ${saved.purpose}${saved.transactionReference ? ` · Ref: ${saved.transactionReference}` : ""}`,
+          });
+        })
+        .catch(() => {});
     }
 
     res.status(201).json({
@@ -156,6 +215,10 @@ export async function updateDisbursement(req, res) {
       transactionReference,
       remarks,
       receiptUrl,
+      commissionAmount,
+      commissionStatus,
+      commissionReceivedDate,
+      commissionInvoiceRef,
     } = req.body;
 
     const disbursement = await Disbursement.findOne({
@@ -172,6 +235,10 @@ export async function updateDisbursement(req, res) {
     if (paymentDate) disbursement.paymentDate = paymentDate;
     if (transactionReference !== undefined) disbursement.transactionReference = transactionReference;
     if (remarks !== undefined) disbursement.remarks = remarks;
+    if (commissionAmount !== undefined) disbursement.commissionAmount = Number(commissionAmount) || 0;
+    if (commissionStatus !== undefined) disbursement.commissionStatus = commissionStatus;
+    if (commissionReceivedDate !== undefined) disbursement.commissionReceivedDate = commissionReceivedDate;
+    if (commissionInvoiceRef !== undefined) disbursement.commissionInvoiceRef = commissionInvoiceRef;
 
     if (receiptUrl) {
       disbursement.supportingDocuments.push({
@@ -186,6 +253,41 @@ export async function updateDisbursement(req, res) {
 
     // Sync parent lead
     await syncParentLeadDisbursement(disbursement.leadId);
+
+    if (disbursement.status === "Disbursed") {
+      const disbursedAmt =
+        disbursement.actualDisbursedAmount ||
+        disbursement.approvedAmount ||
+        disbursement.requestedAmount;
+      Lead.findOne({ leadId: disbursement.leadId })
+        .select("email student owner")
+        .lean()
+        .then(async (lead) => {
+          if (lead?.email) {
+            await sendDisbursementNotificationEmail({
+              email: lead.email,
+              studentName: lead.student || disbursement.studentName,
+              leadId: disbursement.leadId,
+              lender: disbursement.lender,
+              trancheNumber: disbursement.trancheNumber,
+              amount: disbursedAmt,
+              purpose: disbursement.purpose,
+              transactionReference: disbursement.transactionReference,
+            });
+          }
+          await notifyStaffOnCaseEvent({
+            leadOwnerName: lead?.owner,
+            eventTitle: `Disbursement Released (Tranche #${disbursement.trancheNumber})`,
+            leadId: disbursement.leadId,
+            studentName: lead?.student || disbursement.studentName,
+            lender: disbursement.lender,
+            amountLabel: "Disbursed Amount",
+            amount: disbursedAmt,
+            details: `Purpose: ${disbursement.purpose}${disbursement.transactionReference ? ` · Ref: ${disbursement.transactionReference}` : ""}`,
+          });
+        })
+        .catch(() => {});
+    }
 
     res.json({
       success: true,

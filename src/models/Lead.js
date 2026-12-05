@@ -303,6 +303,8 @@ const leadSchema = new mongoose.Schema(
       location: { type: String, default: "" },
       marketValue: { type: Number, default: 0 },
       owner: { type: String, default: "" },
+      cashCollateralAmount: { type: Number, default: 0 },
+      cashCollateralDetails: { type: String, default: "" },
     },
     studentDocuments: {
       type: [documentSchema],

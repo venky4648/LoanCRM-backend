@@ -1,6 +1,12 @@
 import LoanApplication from "../models/LoanApplication.js";
 import Disbursement from "../models/Disbursement.js";
 import Lead from "../models/Lead.js";
+import {
+  sendSanctionNotificationEmail,
+  sendBankQueryNotificationEmail,
+  sendRejectionNotificationEmail,
+  notifyStaffOnCaseEvent,
+} from "../services/emailServiceClient.js";
 
 // Helper to calculate financial summary for a loan application
 export async function calculateAppFinancials(applicationId, fallbackSanctioned = 0, fallbackRequested = 0) {
@@ -115,13 +121,30 @@ export async function listLoanApplications(req, res) {
   }
 }
 
-// 2. Create a new loan application (reusing existing student lead details)
+// 2. Create one or multiple loan applications (reusing existing student lead details)
 export async function createLoanApplication(req, res) {
   try {
-    const { leadId, lender, requestedAmount, assignedRM, lenderSpecificData, selectedDocuments } = req.body;
+    const {
+      leadId,
+      lender,
+      lenders,
+      requestedAmount,
+      assignedRM,
+      lenderSpecificData,
+      selectedDocuments,
+      programType,
+      loanProduct,
+    } = req.body;
 
-    if (!leadId || !lender) {
-      return res.status(400).json({ success: false, error: "leadId and lender partner are required." });
+    // Normalize single lender OR array of lenders into one uniform list
+    const lenderItems = Array.isArray(lenders) && lenders.length > 0
+      ? lenders
+      : lender
+      ? [{ lender, requestedAmount }]
+      : [];
+
+    if (!leadId || lenderItems.length === 0) {
+      return res.status(400).json({ success: false, error: "leadId and at least one lender partner are required." });
     }
 
     // Find student lead to reuse info
@@ -133,27 +156,7 @@ export async function createLoanApplication(req, res) {
       return res.status(404).json({ success: false, error: "Student lead not found." });
     }
 
-    // Check if an active application for this lender already exists
-    const existing = await LoanApplication.findOne({
-      leadId: lead.leadId,
-      lender: lender.trim(),
-      applicationStatus: { $nin: ["Rejected", "Withdrawn", "Expired"] },
-    });
-
-    if (existing) {
-      return res.status(409).json({
-        success: false,
-        error: `An active application with ${lender} already exists (${existing.applicationId}).`,
-        existingApplicationId: existing.applicationId,
-      });
-    }
-
-    const lenderCode = lender.slice(0, 3).toUpperCase().replace(/[^A-Z]/g, "X");
-    const uniqueAppId = `APP-${lenderCode}-${Math.floor(100000 + Math.random() * 900000)}`;
     const nowIso = new Date().toISOString();
-    const reqAmount = Number(requestedAmount) || Number(lead.amount) || 0;
-
-    // Pick candidate documents from lead if not explicitly selected
     const initialDocs = Array.isArray(selectedDocuments) && selectedDocuments.length > 0
       ? selectedDocuments
       : (lead.workflowDocuments || []).map((d) => ({
@@ -164,52 +167,93 @@ export async function createLoanApplication(req, res) {
           isRequired: d.required ?? true,
         }));
 
-    const newApp = new LoanApplication({
-      applicationId: uniqueAppId,
-      leadId: lead.leadId,
-      studentName: lead.student || "Student Applicant",
-      studentPhone: lead.phone || "",
-      studentEmail: lead.email || "",
-      country: lead.country || lead.planningCountry || "",
-      university: lead.university || "",
-      course: lead.course || "",
-      lender: lender.trim(),
-      requestedAmount: reqAmount,
-      assignedRM: assignedRM || lead.handover?.processingOwner || req.user?.name || "Nikhil V (Lead Processing)",
-      applicationStatus: "Draft",
-      lenderSpecificData: lenderSpecificData || {},
-      selectedDocuments: initialDocs,
-      statusHistory: [
-        {
-          previousStatus: "None",
-          newStatus: "Draft",
-          updatedBy: req.user?.name || "Relationship Manager",
-          updatedAt: nowIso,
-          remarks: `Draft loan application package created for ${lender.trim()} (Req: ₹${reqAmount.toLocaleString("en-IN")}).`,
-        },
-      ],
-    });
+    const createdApps = [];
+    const skipped = [];
 
-    const saved = await newApp.save();
+    for (const item of lenderItems) {
+      const lenderName = String(item?.lender || "").trim();
+      if (!lenderName) continue;
 
-    // Register activity on parent Lead timeline
-    if (Array.isArray(lead.activities)) {
-      lead.activities.unshift({
-        id: `act_${Date.now()}`,
-        caseId: lead.leadId,
-        type: "lender_application_created",
-        description: `New loan application package created for ${lender} (${uniqueAppId}) by ${req.user?.name || "RM"}.`,
-        comment: `Requested Amount: ₹${reqAmount.toLocaleString("en-IN")}`,
-        updatedBy: req.user?.name || "Relationship Manager",
-        timestamp: nowIso,
+      const existing = await LoanApplication.findOne({
+        leadId: lead.leadId,
+        lender: lenderName,
+        applicationStatus: { $nin: ["Rejected", "Withdrawn", "Expired"] },
       });
+
+      if (existing) {
+        skipped.push({ lender: lenderName, existingApplicationId: existing.applicationId });
+        continue;
+      }
+
+      const lenderCode = lenderName.slice(0, 3).toUpperCase().replace(/[^A-Z]/g, "X");
+      const uniqueAppId = `APP-${lenderCode}-${Math.floor(100000 + Math.random() * 900000)}`;
+      const reqAmount = Number(item?.requestedAmount) || Number(requestedAmount) || Number(lead.amount) || 0;
+
+      const newApp = new LoanApplication({
+        applicationId: uniqueAppId,
+        leadId: lead.leadId,
+        studentName: lead.student || "Student Applicant",
+        studentPhone: lead.phone || "",
+        studentEmail: lead.email || "",
+        country: lead.country || lead.planningCountry || "",
+        university: lead.university || "",
+        course: lead.course || "",
+        lender: lenderName,
+        requestedAmount: reqAmount,
+        assignedRM: assignedRM || lead.handover?.processingOwner || req.user?.name || "Nikhil V (Lead Processing)",
+        applicationStatus: "Draft",
+        lenderSpecificData: {
+          ...(lenderSpecificData || {}),
+          ...(programType ? { programType } : {}),
+          ...(loanProduct ? { loanProduct } : {}),
+          ...(item?.notes ? { notes: item.notes } : {}),
+        },
+        selectedDocuments: initialDocs,
+        statusHistory: [
+          {
+            previousStatus: "None",
+            newStatus: "Draft",
+            updatedBy: req.user?.name || "Relationship Manager",
+            updatedAt: nowIso,
+            remarks: `Draft loan application package created for ${lenderName} (Req: ₹${reqAmount.toLocaleString("en-IN")}).`,
+          },
+        ],
+      });
+
+      const saved = await newApp.save();
+      createdApps.push(saved);
+
+      if (Array.isArray(lead.activities)) {
+        lead.activities.unshift({
+          id: `act_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          caseId: lead.leadId,
+          type: "lender_application_created",
+          description: `New loan application package created for ${lenderName} (${uniqueAppId}) by ${req.user?.name || "RM"}.`,
+          comment: `Requested Amount: ₹${reqAmount.toLocaleString("en-IN")}`,
+          updatedBy: req.user?.name || "Relationship Manager",
+          timestamp: nowIso,
+        });
+      }
+    }
+
+    if (createdApps.length === 0 && skipped.length > 0) {
+      return res.status(409).json({
+        success: false,
+        error: `Active application(s) already exist for: ${skipped.map((s) => `${s.lender} (${s.existingApplicationId})`).join(", ")}`,
+        skipped,
+      });
+    }
+
+    if (createdApps.length > 0 && Array.isArray(lead.activities)) {
       await lead.save();
     }
 
     res.status(201).json({
       success: true,
-      message: `Loan application package for ${lender} created successfully.`,
-      application: saved,
+      message: `${createdApps.length} loan application package(s) created successfully.`,
+      application: createdApps[0],
+      created: createdApps,
+      skipped,
     });
   } catch (error) {
     console.error("[createLoanApplication] Error:", error);
@@ -306,7 +350,19 @@ export async function updateLoanApplication(req, res) {
 export async function recordBankSubmission(req, res) {
   try {
     const { id } = req.params;
-    const { channel, referenceNumber, submittedAt, acknowledgementUrl, notes } = req.body;
+    const {
+      channel,
+      submissionChannel,
+      referenceNumber,
+      bankReferenceNumber,
+      submittedAt,
+      submissionDate,
+      acknowledgementUrl,
+      notes,
+    } = req.body;
+    const resolvedChannel = channel || submissionChannel || "Bank Portal";
+    const resolvedRef = referenceNumber || bankReferenceNumber || `REF-${Math.floor(100000 + Math.random() * 900000)}`;
+    const resolvedSubmittedAt = submittedAt || submissionDate;
 
     const application = await LoanApplication.findOne({
       $or: [{ applicationId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }],
@@ -318,12 +374,12 @@ export async function recordBankSubmission(req, res) {
 
     const previousStatus = application.applicationStatus;
     const nowIso = new Date().toISOString();
-    const ref = referenceNumber || `REF-${Math.floor(100000 + Math.random() * 900000)}`;
+    const ref = resolvedRef;
 
     application.submissionDetails = {
-      channel: channel || "Bank Portal",
+      channel: resolvedChannel,
       referenceNumber: ref,
-      submittedAt: submittedAt || nowIso,
+      submittedAt: resolvedSubmittedAt || nowIso,
       submittedBy: req.user?.name || "Relationship Manager",
       acknowledgementUrl: acknowledgementUrl || "",
       notes: notes || "",
@@ -335,7 +391,7 @@ export async function recordBankSubmission(req, res) {
       newStatus: "Submitted to Bank",
       updatedBy: req.user?.name || "Relationship Manager",
       updatedAt: nowIso,
-      remarks: `Submitted to ${application.lender} via ${channel || "Bank Portal"}. Reference No: ${ref}. Notes: ${notes || "None"}`,
+      remarks: `Submitted to ${application.lender} via ${resolvedChannel}. Reference No: ${ref}. Notes: ${notes || "None"}`,
     });
 
     await application.save();
@@ -413,9 +469,13 @@ export async function updateApplicationStatus(req, res) {
 export async function addBankQuery(req, res) {
   try {
     const { id } = req.params;
-    const { queryDescription, deadline, supportingDocuments } = req.body;
+    const { queryDescription, queryTitle, description, deadline, supportingDocuments } = req.body;
+    const resolvedDescription = String(
+      queryDescription ||
+        (queryTitle && description ? `${queryTitle}: ${description}` : description || queryTitle || "")
+    ).trim();
 
-    if (!queryDescription || !queryDescription.trim()) {
+    if (!resolvedDescription) {
       return res.status(400).json({ success: false, error: "queryDescription is required." });
     }
 
@@ -432,7 +492,7 @@ export async function addBankQuery(req, res) {
 
     const queryItem = {
       id: queryId,
-      queryDescription: queryDescription.trim(),
+      queryDescription: resolvedDescription,
       queryDate: nowIso,
       deadline: deadline || "",
       response: "",
@@ -451,10 +511,37 @@ export async function addBankQuery(req, res) {
       newStatus: "Query Raised",
       updatedBy: req.user?.name || "Relationship Manager",
       updatedAt: nowIso,
-      remarks: `Bank raised query: "${queryDescription.trim()}". Status moved to Query Raised.`,
+      remarks: `Bank raised query: "${resolvedDescription}". Status moved to Query Raised.`,
     });
 
     await application.save();
+
+    if (application.studentEmail) {
+      sendBankQueryNotificationEmail({
+        email: application.studentEmail,
+        studentName: application.studentName,
+        leadId: application.leadId,
+        lender: application.lender,
+        queryDescription: resolvedDescription,
+        deadline: deadline || "",
+      }).catch(() => {});
+    }
+    Lead.findOne({ leadId: application.leadId })
+      .select("owner")
+      .lean()
+      .then((lead) =>
+        notifyStaffOnCaseEvent({
+          leadOwnerName: lead?.owner,
+          eventTitle: "Bank Query Raised",
+          leadId: application.leadId,
+          studentName: application.studentName,
+          lender: application.lender,
+          amountLabel: "Requested Amount",
+          amount: application.requestedAmount || 0,
+          details: `Query: ${resolvedDescription}`,
+        })
+      )
+      .catch(() => {});
 
     res.status(201).json({
       success: true,
@@ -532,13 +619,18 @@ export async function recordSanctionDecision(req, res) {
       interestRate,
       interestType,
       tenureMonths,
+      loanTenureMonths,
       moratoriumMonths,
+      moratoriumPeriodMonths,
       processingFee,
       otherCharges,
       bankRefNo,
+      sanctionReferenceNumber,
       sanctionLetterUrl,
       specialConditions,
       rmRemarks,
+      notes,
+      rejectionReason,
       revisionReason,
     } = req.body;
 
@@ -567,20 +659,25 @@ export async function recordSanctionDecision(req, res) {
       });
     }
 
+    const resolvedTenure = tenureMonths ?? loanTenureMonths;
+    const resolvedMoratorium = moratoriumMonths ?? moratoriumPeriodMonths;
+    const resolvedBankRef = bankRefNo || sanctionReferenceNumber || application.sanctionDetails?.bankRefNo || "";
+    const resolvedRemarks = rmRemarks || notes || rejectionReason || "";
+
     application.sanctionDetails = {
       sanctionedAmount: newSanctionAmount,
       interestRate: Number(interestRate) || application.sanctionDetails?.interestRate || 11.25,
       interestType: interestType || application.sanctionDetails?.interestType || "Floating",
-      tenureMonths: Number(tenureMonths) || application.sanctionDetails?.tenureMonths || 120,
-      moratoriumMonths: Number(moratoriumMonths) || application.sanctionDetails?.moratoriumMonths || 6,
+      tenureMonths: Number(resolvedTenure) || application.sanctionDetails?.tenureMonths || 120,
+      moratoriumMonths: Number(resolvedMoratorium) || application.sanctionDetails?.moratoriumMonths || 6,
       processingFee: Number(processingFee) || application.sanctionDetails?.processingFee || 0,
       otherCharges: Number(otherCharges) || application.sanctionDetails?.otherCharges || 0,
       sanctionDate: nowIso,
       validityDate: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
-      bankRefNo: bankRefNo || application.sanctionDetails?.bankRefNo || "",
+      bankRefNo: resolvedBankRef,
       sanctionLetterUrl: sanctionLetterUrl || application.sanctionDetails?.sanctionLetterUrl || "",
       specialConditions: specialConditions || application.sanctionDetails?.specialConditions || "",
-      rmRemarks: rmRemarks || "",
+      rmRemarks: resolvedRemarks,
       revisionHistory,
     };
 
@@ -592,10 +689,66 @@ export async function recordSanctionDecision(req, res) {
       newStatus: targetStatus,
       updatedBy: req.user?.name || "Relationship Manager",
       updatedAt: nowIso,
-      remarks: `Bank decision recorded: ${targetStatus}. Sanctioned Amount: ₹${newSanctionAmount.toLocaleString("en-IN")}. Notes: ${rmRemarks || "None"}`,
+      remarks: `Bank decision recorded: ${targetStatus}. Sanctioned Amount: ₹${newSanctionAmount.toLocaleString("en-IN")}. Notes: ${resolvedRemarks || "None"}`,
     });
 
     await application.save();
+
+    if (targetStatus === "Sanctioned" && newSanctionAmount > 0) {
+      if (application.studentEmail) {
+        sendSanctionNotificationEmail({
+          email: application.studentEmail,
+          studentName: application.studentName,
+          leadId: application.leadId,
+          lender: application.lender,
+          sanctionedAmount: newSanctionAmount,
+          roi: application.sanctionDetails?.interestRate,
+          tenureMonths: application.sanctionDetails?.tenureMonths,
+        }).catch(() => {});
+      }
+      Lead.findOne({ leadId: application.leadId })
+        .select("owner")
+        .lean()
+        .then((lead) =>
+          notifyStaffOnCaseEvent({
+            leadOwnerName: lead?.owner,
+            eventTitle: "Loan Sanctioned",
+            leadId: application.leadId,
+            studentName: application.studentName,
+            lender: application.lender,
+            amountLabel: "Sanctioned Amount",
+            amount: newSanctionAmount,
+            details: `ROI: ${application.sanctionDetails?.interestRate || "—"}% · Tenure: ${application.sanctionDetails?.tenureMonths || "—"} months`,
+          })
+        )
+        .catch(() => {});
+    } else if (targetStatus === "Rejected") {
+      if (application.studentEmail) {
+        sendRejectionNotificationEmail({
+          email: application.studentEmail,
+          studentName: application.studentName,
+          leadId: application.leadId,
+          lender: application.lender,
+          reason: resolvedRemarks,
+        }).catch(() => {});
+      }
+      Lead.findOne({ leadId: application.leadId })
+        .select("owner")
+        .lean()
+        .then((lead) =>
+          notifyStaffOnCaseEvent({
+            leadOwnerName: lead?.owner,
+            eventTitle: "Loan Application Rejected",
+            leadId: application.leadId,
+            studentName: application.studentName,
+            lender: application.lender,
+            amountLabel: "Requested Amount",
+            amount: application.requestedAmount || 0,
+            details: `Reason: ${resolvedRemarks || "Not specified"}`,
+          })
+        )
+        .catch(() => {});
+    }
 
     res.json({
       success: true,
@@ -612,7 +765,9 @@ export async function recordSanctionDecision(req, res) {
 export async function recordStudentAcceptance(req, res) {
   try {
     const { id } = req.params;
-    const { status, remarks, documentUrl } = req.body;
+    const { status, studentAcceptance, remarks, studentRemarks, documentUrl } = req.body;
+    const resolvedStatus = status || studentAcceptance || "Accepted";
+    const resolvedRemarks = remarks || studentRemarks || "";
 
     const application = await LoanApplication.findOne({
       $or: [{ applicationId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }],
@@ -624,9 +779,9 @@ export async function recordStudentAcceptance(req, res) {
 
     const nowIso = new Date().toISOString();
     application.studentAcceptance = {
-      status: status || "Accepted",
+      status: resolvedStatus,
       respondedAt: nowIso,
-      remarks: remarks || "",
+      remarks: resolvedRemarks,
       documentUrl: documentUrl || "",
     };
 
@@ -635,7 +790,7 @@ export async function recordStudentAcceptance(req, res) {
       newStatus: application.applicationStatus,
       updatedBy: req.user?.name || "Relationship Manager",
       updatedAt: nowIso,
-      remarks: `Student response on sanction: ${status || "Accepted"}. Remarks: ${remarks || "None"}`,
+      remarks: `Student response on sanction: ${resolvedStatus}. Remarks: ${resolvedRemarks || "None"}`,
     });
 
     await application.save();
@@ -655,7 +810,15 @@ export async function recordStudentAcceptance(req, res) {
 export async function updateAgreementAndConditions(req, res) {
   try {
     const { id } = req.params;
-    const { agreementStatus, agreementUrl, conditions } = req.body;
+    const {
+      agreementStatus,
+      agreementUrl,
+      agreementDocumentUrl,
+      agreementSignedDate,
+      stampDutyPaid,
+      nachSubmitted,
+      conditions,
+    } = req.body;
 
     const application = await LoanApplication.findOne({
       $or: [{ applicationId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }],
@@ -666,18 +829,35 @@ export async function updateAgreementAndConditions(req, res) {
     }
 
     const nowIso = new Date().toISOString();
+    const resolvedAgreementStatus =
+      agreementStatus || (agreementSignedDate || stampDutyPaid || nachSubmitted ? "Executed" : undefined);
 
-    if (agreementStatus) {
+    if (resolvedAgreementStatus) {
       application.agreementDetails = {
-        status: agreementStatus,
-        executedAt: agreementStatus === "Executed" || agreementStatus === "Uploaded" ? nowIso : application.agreementDetails?.executedAt,
-        documentUrl: agreementUrl || application.agreementDetails?.documentUrl || "",
-        notes: req.body.agreementNotes || "",
+        status: resolvedAgreementStatus,
+        executedAt:
+          agreementSignedDate ||
+          (resolvedAgreementStatus === "Executed" || resolvedAgreementStatus === "Uploaded"
+            ? nowIso
+            : application.agreementDetails?.executedAt),
+        documentUrl: agreementUrl || agreementDocumentUrl || application.agreementDetails?.documentUrl || "",
+        notes:
+          req.body.agreementNotes ||
+          `Stamp Duty: ${stampDutyPaid ? "Paid" : "Pending"}, NACH: ${nachSubmitted ? "Submitted" : "Pending"}`,
       };
     }
 
     if (Array.isArray(conditions)) {
-      application.conditions = conditions;
+      application.conditions = conditions.map((c, idx) => ({
+        id: c.id || `cp_${idx + 1}`,
+        description:
+          c.description ||
+          (c.conditionType && c.title ? `${c.conditionType}: ${c.title}` : c.title || c.conditionType || "Condition"),
+        requiredDoc: c.requiredDoc || c.conditionType || "",
+        status: c.status || "Pending",
+        remarks: c.remarks || c.verificationRemarks || "",
+        documentUrl: c.documentUrl || "",
+      }));
     }
 
     await application.save();

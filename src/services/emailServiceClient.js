@@ -1,4 +1,5 @@
 import { env } from "../config/env.js";
+import { User } from "../models/User.js";
 
 /**
  * Sends a Password Reset Email via Loan CRM Email Service
@@ -202,4 +203,250 @@ export async function sendWelcomeEmail({ email, name, role }) {
     console.warn(`[Loan CRM Backend] Email Service call failed (non-blocking): ${message}`);
     return { success: false, error: message };
   }
+}
+
+
+/**
+ * Shared internal helper for operational CRM emails via Loan CRM Email Service
+ */
+async function dispatchCrmEmail({ to, subject, html, text, senderName = "Normiloans CRM" }) {
+  if (!to || !String(to).includes("@")) {
+    return { success: false, error: "Invalid recipient email" };
+  }
+  const emailServiceUrl = env.EMAIL_SERVICE_URL || "http://127.0.0.1:4008";
+  const serviceAuthToken = env.SERVICE_AUTH_TOKEN || "8f4b27a91c5e4d31b0d7f4e8a2c91f3d7e5a4b1c9d2e3f6a";
+
+  try {
+    const res = await fetch(`${emailServiceUrl}/api/v1/email/send`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Service-Auth": serviceAuthToken,
+      },
+      body: JSON.stringify({ to, subject, html, text, senderName }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      console.warn(`[Loan CRM Backend] Operational email failed (${subject}):`, data);
+      return { success: false, error: data.error || "Email service error" };
+    }
+    return { success: true, messageId: data.messageId };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`[Loan CRM Backend] Operational email dispatch warning (${subject}): ${message}`);
+    return { success: false, error: message };
+  }
+}
+
+/**
+ * 1. Student Registration Confirmation Email
+ */
+export async function sendStudentRegistrationEmail({ email, name, leadId, country, university }) {
+  const subject = `Application Received (${leadId}) — Normiloans Education Loans`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
+      <h2 style="color: #F26500; margin-top: 0;">Normiloans CRM</h2>
+      <p>Hi <strong>${name}</strong>,</p>
+      <p>Thank you for submitting your education loan application with <strong>Normiloans</strong>.</p>
+      <div style="background-color: #EDF3FD; padding: 14px; border-radius: 8px; margin: 16px 0;">
+        <p style="margin: 4px 0;"><strong>Case ID:</strong> ${leadId}</p>
+        ${country ? `<p style="margin: 4px 0;"><strong>Destination:</strong> ${country}</p>` : ""}
+        ${university ? `<p style="margin: 4px 0;"><strong>University:</strong> ${university}</p>` : ""}
+      </div>
+      <p>Our education loan advisor will reach out shortly to guide you through document verification and lender matching.</p>
+      <p style="font-size: 12px; color: #64748B; margin-top: 24px;">Normiloans · Hyderabad, Telangana</p>
+    </div>
+  `;
+  const text = `Hi ${name},\n\nThank you for submitting your education loan application (${leadId}) with Normiloans.\nOur advisor will contact you shortly.\n\nNormiloans`;
+  return dispatchCrmEmail({ to: email, subject, html, text, senderName: "Normiloans Admissions Desk" });
+}
+
+/**
+ * 2. Case Handover Notification Email to Relationship Manager
+ */
+export async function sendHandoverNotificationEmail({ toEmail, toName, leadId, studentName, handedOverBy, remarks }) {
+  const subject = `Case Handed Over (${leadId}): ${studentName}`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
+      <h2 style="color: #0F2237; margin-top: 0;">New Case Assigned for Processing</h2>
+      <p>Hi <strong>${toName || "Relationship Manager"}</strong>,</p>
+      <p>A student loan file has been handed over to you by <strong>${handedOverBy || "Sales Team"}</strong>.</p>
+      <div style="background-color: #F8FAFC; padding: 14px; border-left: 3px solid #F26500; border-radius: 6px; margin: 16px 0;">
+        <p style="margin: 4px 0;"><strong>Case ID:</strong> ${leadId}</p>
+        <p style="margin: 4px 0;"><strong>Student:</strong> ${studentName}</p>
+        ${remarks ? `<p style="margin: 4px 0;"><strong>Remarks:</strong> ${remarks}</p>` : ""}
+      </div>
+      <p>Please review the file under <strong>Loan Processing</strong> in Normiloans CRM.</p>
+    </div>
+  `;
+  const text = `Hi ${toName || "RM"},\n\nCase ${leadId} (${studentName}) has been handed over to you by ${handedOverBy || "Sales Team"}.\nRemarks: ${remarks || "None"}\n\nNormiloans CRM`;
+  return dispatchCrmEmail({ to: toEmail, subject, html, text });
+}
+
+/**
+ * 3. Loan Sanction Notification Email to Student
+ */
+export async function sendSanctionNotificationEmail({ email, studentName, leadId, lender, sanctionedAmount, roi, tenureMonths }) {
+  const formattedAmt = Number(sanctionedAmount || 0).toLocaleString("en-IN");
+  const subject = `Congratulations! Loan Sanctioned by ${lender} (${leadId})`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
+      <h2 style="color: #F26500; margin-top: 0;">Loan Sanction Update</h2>
+      <p>Hi <strong>${studentName}</strong>,</p>
+      <p>Great news! Your education loan application (<strong>${leadId}</strong>) has received a sanction decision from <strong>${lender}</strong>.</p>
+      <div style="background-color: #EDF3FD; padding: 14px; border-radius: 8px; margin: 16px 0;">
+        <p style="margin: 4px 0;"><strong>Sanctioned Amount:</strong> ₹${formattedAmt}</p>
+        ${roi ? `<p style="margin: 4px 0;"><strong>Interest Rate (ROI):</strong> ${roi}% p.a.</p>` : ""}
+        ${tenureMonths ? `<p style="margin: 4px 0;"><strong>Tenure:</strong> ${tenureMonths} months</p>` : ""}
+      </div>
+      <p>Your Relationship Manager will coordinate with you on sanction acceptance and pre-disbursement formalities.</p>
+    </div>
+  `;
+  const text = `Hi ${studentName},\n\nYour loan (${leadId}) has been sanctioned by ${lender} for ₹${formattedAmt}.\nYour RM will contact you with next steps.\n\nNormiloans CRM`;
+  return dispatchCrmEmail({ to: email, subject, html, text });
+}
+
+/**
+ * 4. Disbursement Tranche Released Email to Student
+ */
+export async function sendDisbursementNotificationEmail({ email, studentName, leadId, lender, trancheNumber, amount, purpose, transactionReference }) {
+  const formattedAmt = Number(amount || 0).toLocaleString("en-IN");
+  const subject = `Disbursement Released — Tranche #${trancheNumber} (${leadId})`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
+      <h2 style="color: #0F2237; margin-top: 0;">Disbursement Confirmation</h2>
+      <p>Hi <strong>${studentName}</strong>,</p>
+      <p>Tranche #${trancheNumber} from <strong>${lender}</strong> for your loan (<strong>${leadId}</strong>) has been marked as <strong>Disbursed</strong>.</p>
+      <div style="background-color: #F8FAFC; padding: 14px; border-left: 3px solid #16A34A; border-radius: 6px; margin: 16px 0;">
+        <p style="margin: 4px 0;"><strong>Disbursed Amount:</strong> ₹${formattedAmt}</p>
+        <p style="margin: 4px 0;"><strong>Purpose:</strong> ${purpose}</p>
+        ${transactionReference ? `<p style="margin: 4px 0;"><strong>Transaction Ref:</strong> ${transactionReference}</p>` : ""}
+      </div>
+      <p>Normiloans CRM · Hyderabad, Telangana</p>
+    </div>
+  `;
+  const text = `Hi ${studentName},\n\nTranche #${trancheNumber} (₹${formattedAmt} for ${purpose}) from ${lender} has been disbursed for ${leadId}.\nRef: ${transactionReference || "N/A"}\n\nNormiloans CRM`;
+  return dispatchCrmEmail({ to: email, subject, html, text });
+}
+
+
+/**
+ * 5. Internal Staff Alert (Sales Owner & Super Admin) for Sanction / Disbursement
+ */
+export async function notifyStaffOnCaseEvent({
+  leadOwnerName,
+  eventTitle,
+  leadId,
+  studentName,
+  lender,
+  amountLabel,
+  amount,
+  details,
+}) {
+  try {
+    const admins = await User.find({ role: "superadmin", status: "active" })
+      .select("name email")
+      .lean();
+
+    const recipients = new Map();
+    for (const a of admins) {
+      if (a?.email) recipients.set(a.email.toLowerCase(), a);
+    }
+
+    if (leadOwnerName && leadOwnerName !== "Sales Team") {
+      const escaped = leadOwnerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const ownerUser = await User.findOne({
+        name: new RegExp(`^${escaped}$`, "i"),
+        status: "active",
+      })
+        .select("name email")
+        .lean();
+      if (ownerUser?.email) {
+        recipients.set(ownerUser.email.toLowerCase(), ownerUser);
+      }
+    }
+
+    const formattedAmt = Number(amount || 0).toLocaleString("en-IN");
+    const subject = `[CRM Alert] ${eventTitle} — ${studentName} (${leadId})`;
+
+    await Promise.all(
+      Array.from(recipients.values()).map((recipient) => {
+        const html = `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
+            <h2 style="color: #0F2237; margin-top: 0;">${eventTitle}</h2>
+            <p>Hi <strong>${recipient.name || "Team"}</strong>,</p>
+            <p>A milestone update has been recorded in Normiloans CRM:</p>
+            <div style="background-color: #F8FAFC; padding: 14px; border-left: 3px solid #F26500; border-radius: 6px; margin: 16px 0;">
+              <p style="margin: 4px 0;"><strong>Case ID:</strong> ${leadId}</p>
+              <p style="margin: 4px 0;"><strong>Student:</strong> ${studentName}</p>
+              <p style="margin: 4px 0;"><strong>Lender:</strong> ${lender}</p>
+              <p style="margin: 4px 0;"><strong>${amountLabel}:</strong> ₹${formattedAmt}</p>
+              ${details ? `<p style="margin: 4px 0;"><strong>Details:</strong> ${details}</p>` : ""}
+            </div>
+            <p style="font-size: 12px; color: #64748B;">Normiloans CRM · Internal Operational Alert</p>
+          </div>
+        `;
+        const text = `Hi ${recipient.name || "Team"},\n\n${eventTitle} for ${studentName} (${leadId}) via ${lender}.\n${amountLabel}: ₹${formattedAmt}\n${details || ""}\n\nNormiloans CRM`;
+        return dispatchCrmEmail({ to: recipient.email, subject, html, text });
+      })
+    );
+  } catch (err) {
+    console.warn("[notifyStaffOnCaseEvent] Warning:", err instanceof Error ? err.message : String(err));
+  }
+}
+
+
+/**
+ * 6. Case Returned to Sales Email (to Sales Owner & Super Admins)
+ */
+export async function sendReturnToSalesEmail({ leadOwnerName, leadId, studentName, returnedBy, reason }) {
+  return notifyStaffOnCaseEvent({
+    leadOwnerName,
+    eventTitle: "Case Returned to Sales for Corrections",
+    leadId,
+    studentName,
+    lender: "Processing → Sales",
+    amountLabel: "Returned By",
+    amount: 0,
+    details: `Returned by ${returnedBy || "Relationship Manager"} · Reason: ${reason}`,
+  });
+}
+
+/**
+ * 7. Bank Query Raised Email (to Student)
+ */
+export async function sendBankQueryNotificationEmail({ email, studentName, leadId, lender, queryDescription, deadline }) {
+  const subject = `Action Required: Bank Query from ${lender} (${leadId})`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
+      <h2 style="color: #F26500; margin-top: 0;">Bank Query / Document Clarification</h2>
+      <p>Hi <strong>${studentName}</strong>,</p>
+      <p><strong>${lender}</strong> has raised a query on your education loan application (<strong>${leadId}</strong>):</p>
+      <div style="background-color: #FFF7ED; padding: 14px; border-left: 3px solid #F26500; border-radius: 6px; margin: 16px 0;">
+        <p style="margin: 4px 0;"><strong>Query:</strong> ${queryDescription}</p>
+        ${deadline ? `<p style="margin: 4px 0;"><strong>Deadline:</strong> ${deadline}</p>` : ""}
+      </div>
+      <p>Please share the required clarification or document with your Relationship Manager at the earliest.</p>
+    </div>
+  `;
+  const text = `Hi ${studentName},\n\n${lender} raised a query on your loan application (${leadId}):\n${queryDescription}\n\nPlease contact your Relationship Manager.\n\nNormiloans CRM`;
+  return dispatchCrmEmail({ to: email, subject, html, text });
+}
+
+/**
+ * 8. Loan Application Rejected Email (to Student)
+ */
+export async function sendRejectionNotificationEmail({ email, studentName, leadId, lender, reason }) {
+  const subject = `Loan Application Update from ${lender} (${leadId})`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
+      <h2 style="color: #0F2237; margin-top: 0;">Loan Application Decision Update</h2>
+      <p>Hi <strong>${studentName}</strong>,</p>
+      <p>Your loan application (<strong>${leadId}</strong>) with <strong>${lender}</strong> was not approved at this time.</p>
+      ${reason ? `<div style="background-color: #FEF2F2; padding: 14px; border-left: 3px solid #DC2626; border-radius: 6px; margin: 16px 0;"><p style="margin: 4px 0;"><strong>Remarks:</strong> ${reason}</p></div>` : ""}
+      <p>Don't worry — your Relationship Manager can review alternate partner banks/NBFCs and reroute your application immediately.</p>
+    </div>
+  `;
+  const text = `Hi ${studentName},\n\nYour loan application (${leadId}) with ${lender} was not approved.${reason ? ` Remarks: ${reason}` : ""}\nYour RM will coordinate alternate lender options with you.\n\nNormiloans CRM`;
+  return dispatchCrmEmail({ to: email, subject, html, text });
 }

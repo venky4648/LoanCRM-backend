@@ -3,6 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import multer from "multer";
 import { Lead } from "../models/Lead.js";
+import { User } from "../models/User.js";
+import {
+  sendStudentRegistrationEmail,
+  sendHandoverNotificationEmail,
+  sendReturnToSalesEmail,
+} from "../services/emailServiceClient.js";
 
 // Helper to generate a unique NL-XXXX ID
 async function generateUniqueLeadId() {
@@ -138,6 +144,16 @@ export async function publicRegisterLead(req, res) {
 
     const leadObj = saved.toObject();
     leadObj.id = leadObj.leadId;
+
+    if (leadObj.email) {
+      sendStudentRegistrationEmail({
+        email: leadObj.email,
+        name: leadObj.student,
+        leadId: leadObj.leadId,
+        country: leadObj.studyCountry || leadObj.country,
+        university: leadObj.university,
+      }).catch(() => {});
+    }
 
     res.status(201).json({
       success: true,
@@ -296,6 +312,19 @@ export async function createLead(req, res) {
     // Map leadId to id for frontend compatibility
     const leadObj = saved.toObject();
     leadObj.id = leadObj.leadId;
+
+    if (leadObj.email) {
+    }
+
+    if (leadObj.email) {
+      sendStudentRegistrationEmail({
+        email: leadObj.email,
+        name: leadObj.student,
+        leadId: leadObj.leadId,
+        country: leadObj.studyCountry || leadObj.country,
+        university: leadObj.university,
+      }).catch(() => {});
+    }
 
     res.status(201).json({
       success: true,
@@ -611,6 +640,8 @@ export async function addFollowUp(req, res) {
 
     await lead.save();
 
+
+
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
 
@@ -696,6 +727,8 @@ export async function updateFollowUp(req, res) {
     }
 
     await lead.save();
+
+
 
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
@@ -851,6 +884,8 @@ export async function updateLeadDocument(req, res) {
 
     await lead.save();
 
+
+
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
 
@@ -908,6 +943,8 @@ export async function addLeadDocument(req, res) {
     });
 
     await lead.save();
+
+
 
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
@@ -1004,6 +1041,8 @@ export async function updateLeadContact(req, res) {
     lead.activities.unshift(newActivity);
     await lead.save();
 
+
+
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
 
@@ -1050,6 +1089,8 @@ export async function reactivateLeadBackend(req, res) {
     });
 
     await lead.save();
+
+
 
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
@@ -1121,6 +1162,24 @@ export async function handoverLead(req, res) {
 
     await lead.save();
 
+    // Non-blocking handover notification email to assigned RM
+    User.findOne({ name: new RegExp(owner.replace(/\s*\(.*\)$/, "").trim(), "i"), status: "active" })
+      .select("name email")
+      .lean()
+      .then((rmUser) => {
+        if (rmUser?.email) {
+          return sendHandoverNotificationEmail({
+            toEmail: rmUser.email,
+            toName: rmUser.name,
+            leadId: lead.leadId,
+            studentName: lead.student,
+            handedOverBy: lead.handover.handedOverBy,
+            remarks,
+          });
+        }
+      })
+      .catch(() => {});
+
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
 
@@ -1183,6 +1242,14 @@ export async function returnLeadToSales(req, res) {
     });
 
     await lead.save();
+
+    sendReturnToSalesEmail({
+      leadOwnerName: lead.owner,
+      leadId: lead.leadId,
+      studentName: lead.student,
+      returnedBy: returnAuthor,
+      reason: reason.trim(),
+    }).catch(() => {});
 
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
@@ -1253,6 +1320,8 @@ export async function updateLeadLender(req, res) {
 
     await lead.save();
 
+
+
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
 
@@ -1297,6 +1366,8 @@ export async function addLeadComment(req, res) {
 
     lead.activities.unshift(newActivity);
     await lead.save();
+
+
 
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
@@ -1371,6 +1442,8 @@ export async function submitLeadToLender(req, res) {
     });
 
     await lead.save();
+
+
 
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
@@ -1496,6 +1569,8 @@ export async function updateLenderDecision(req, res) {
 
     await lead.save();
 
+
+
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);
 
@@ -1569,6 +1644,8 @@ export async function rerouteLeadToNewLender(req, res) {
     });
 
     await lead.save();
+
+
 
     const formatted = lead.toObject();
     formatted.id = formatted.leadId || String(formatted._id);

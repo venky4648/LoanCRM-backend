@@ -33,6 +33,11 @@ const router = Router();
    Must be mounted before /:id routes to avoid route matching conflicts
    ========================================================================= */
 router.post("/public-register", publicRegisterLead);
+router.post(
+  "/public-register/:id/documents/upload",
+  uploadLeadDocumentsMiddleware,
+  uploadLeadDocuments
+);
 
 /* =========================================================================
    JWT AUTHENTICATION BARRIER
